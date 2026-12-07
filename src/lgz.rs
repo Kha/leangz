@@ -43,6 +43,7 @@ enum OLeanVersion {
   V1,
   V2,
   V4,
+  V5,
 }
 
 #[repr(C, align(8))]
@@ -227,10 +228,10 @@ struct HeaderV4 {
   root: U64<ZLE>,
 }
 
-/// The bytes following the compacted data in a version 4 `.olean` without closures.
+/// The bytes following the compacted data in a version 4 or 5 `.olean` without closures.
 const V4_TRAILER: [u8; 8] = [0; 8];
 
-/// The objects of a version 4 `.olean` (after the root pointer), if it has no closures.
+/// The objects of a version 4 or 5 `.olean` (after the root pointer), if it has no closures.
 fn v4_objects(olean: &[u8]) -> Option<&[u8]> {
   let (header, rest) = Ref::<_, HeaderV4>::from_prefix(olean).ok()?;
   let data_size = usize::try_from(header.data_size.get()).ok()?;
@@ -239,11 +240,16 @@ fn v4_objects(olean: &[u8]) -> Option<&[u8]> {
   (trailer == V4_TRAILER).then_some(objects)
 }
 
+/// Version 5 (lean4#16240) has the layout of version 4 but no GMP numbers: big numbers are
+/// ordinary scalar arrays, and the flags are always 0.
 fn parse_as_v4(olean: &[u8]) -> (Header, &[u8]) {
   let (header, _) = Ref::<_, HeaderV4>::from_prefix(olean).expect("bad header");
   assert_eq!(&header.magic, b"olean");
-  assert_eq!(header.version, 4);
-  assert_eq!(header.flags & !1, 0);
+  match header.version {
+    4 => assert_eq!(header.flags & !1, 0),
+    5 => assert_eq!(header.flags, 0),
+    v => panic!("unexpected olean version: {v}"),
+  }
   let rest = v4_objects(olean).expect("unsupported .olean: contains closures");
   let base = header.base.get();
   let offset = base + size_of::<HeaderV4>() as u64;
@@ -265,6 +271,7 @@ fn try_sniff_olean_version(olean: &[u8]) -> Option<OLeanVersion> {
     1 => Some(OLeanVersion::V1),
     2 => Some(OLeanVersion::V2),
     4 => Some(OLeanVersion::V4),
+    5 => Some(OLeanVersion::V5),
     _ => None,
   }
 }
@@ -281,7 +288,7 @@ fn sniff_olean_version(olean: &[u8]) -> OLeanVersion {
 pub fn is_supported(olean: &[u8]) -> bool {
   match try_sniff_olean_version(olean) {
     None => false,
-    Some(OLeanVersion::V4) => v4_objects(olean).is_some(),
+    Some(OLeanVersion::V4 | OLeanVersion::V5) => v4_objects(olean).is_some(),
     Some(_) => true,
   }
 }
@@ -291,7 +298,7 @@ fn parse_olean_header(version: OLeanVersion, olean: &[u8]) -> (Header, &[u8]) {
     OLeanVersion::V0 => parse_as_v0(olean),
     OLeanVersion::V1 => parse_as_v1(olean),
     OLeanVersion::V2 => parse_as_v2(olean),
-    OLeanVersion::V4 => parse_as_v4(olean),
+    OLeanVersion::V4 | OLeanVersion::V5 => parse_as_v4(olean),
   }
 }
 
@@ -373,8 +380,14 @@ pub fn compress(oleans: &[&[u8]], outfile: impl Write) {
       w.file.write_u64::<LE>(olean.len() as u64).unwrap();
       w.file.write_all(&githash).unwrap();
     }
-    OLeanVersion::V2 | OLeanVersion::V4 => {
-      w.file.write_all(if version == OLeanVersion::V4 { &MAGIC3 } else { &MAGIC2 }).unwrap();
+    OLeanVersion::V2 | OLeanVersion::V4 | OLeanVersion::V5 => {
+      w.file
+        .write_all(match version {
+          OLeanVersion::V4 => &MAGIC3,
+          OLeanVersion::V5 => &MAGIC4,
+          _ => &MAGIC2,
+        })
+        .unwrap();
       w.file.write_u32::<LE>((base >> 16) as u32).unwrap();
       w.file.write_u64::<LE>(end - base).unwrap();
       w.file.write_all(&githash).unwrap();
@@ -564,6 +577,8 @@ pub(crate) const MAGIC0: [u8; 4] = *b"LGZ!";
 pub(crate) const MAGIC1: [u8; 4] = *b"LGZ1";
 pub(crate) const MAGIC2: [u8; 4] = *b"LGZ2";
 pub(crate) const MAGIC3: [u8; 4] = *b"LGZ3";
+/// As `MAGIC3`, for version 5 `.olean` files.
+pub(crate) const MAGIC4: [u8; 4] = *b"LGZ4";
 
 // These are valid in normal and exprish mode
 pub(crate) const UINT0: u8 = 0xd0;
@@ -1512,21 +1527,25 @@ enum LgzVersion {
   V1,
   V2,
   V3,
+  V4,
 }
 
 pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<usize>>) {
   let mut magic = [0u8; 4];
   infile.read_exact(&mut magic).unwrap();
   let version = match magic {
+    MAGIC4 => LgzVersion::V4,
     MAGIC3 => LgzVersion::V3,
     MAGIC2 => LgzVersion::V2,
     MAGIC1 => LgzVersion::V1,
     MAGIC0 => LgzVersion::V0,
     _ => panic!("unrecognized LGZ version"),
   };
+  // Version 3 and 4 archives hold version 4 and 5 `.olean` files, which share their layout.
+  let v4_layout = matches!(version, LgzVersion::V3 | LgzVersion::V4);
   let base = (infile.read_u32::<LE>().unwrap() as u64) << 16;
   let mut w = LgzDecompressor {
-    cfg: Config { use_gmp: use_gmp(false), expr_hash_v2: version == LgzVersion::V3 },
+    cfg: Config { use_gmp: use_gmp(false), expr_hash_v2: v4_layout },
     buf: Vec::with_capacity(infile.read_u64::<LE>().unwrap() as usize),
     file: WithPosition { r: infile, pos: 8 },
     offset: base,
@@ -1548,9 +1567,13 @@ pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<us
       w.buf.extend_from_slice(&githash_in);
       w.buf.extend_from_slice(&[0; 2]);
     }
-    LgzVersion::V2 | LgzVersion::V3 => {
+    LgzVersion::V2 | LgzVersion::V3 | LgzVersion::V4 => {
       w.buf.extend_from_slice(b"olean");
-      w.buf.push(if version == LgzVersion::V3 { 4 } else { 2 });
+      w.buf.push(match version {
+        LgzVersion::V3 => 4,
+        LgzVersion::V4 => 5,
+        _ => 2,
+      });
       let mut githash_in = [0; 40];
       w.file.read_exact(&mut githash_in).unwrap();
       let flags = w.file.read_u8().unwrap();
@@ -1574,7 +1597,7 @@ pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<us
   let base_pos = w.buf.len();
   w.buf.write_u64::<LE>(base).unwrap();
   let data_size_pos = w.buf.len();
-  if version == LgzVersion::V3 {
+  if v4_layout {
     w.buf.write_u64::<LE>(0).unwrap(); // fixed below
   }
   let fixup_pos = w.buf.len();
@@ -1585,7 +1608,7 @@ pub fn decompress(mut infile: impl Read, mut n: usize) -> (Vec<u8>, Vec<Range<us
   loop {
     let root = w.write_obj();
     LE::write_u64(&mut w.buf[(extra + fixup_pos)..], root);
-    if version == LgzVersion::V3 {
+    if v4_layout {
       let data_size = (w.buf.len() - (extra + fixup_pos)) as u64;
       LE::write_u64(&mut w.buf[(extra + data_size_pos)..], data_size);
       w.buf.extend_from_slice(&V4_TRAILER);

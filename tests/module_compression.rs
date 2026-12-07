@@ -196,6 +196,38 @@ fn test_v4_module_roundtrip() {
   );
 }
 
+/// `BigNumbers` was built with a Lean version that writes version 5 `.olean`s, which have the
+/// layout of version 4 but store big numbers as scalar arrays (leanprover/lean4#16240).
+#[test]
+fn test_v5_module_roundtrip() {
+  let test_data_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/module");
+  let read = |ext: &str| {
+    fs::read(format!("{test_data_dir}/BigNumbers.{ext}")).expect("Failed to read .olean file")
+  };
+  let (olean, server, private) = (read("olean"), read("olean.server"), read("olean.private"));
+  for part in [&olean, &server, &private] {
+    assert_eq!(part[5], 5, "expected a version 5 .olean");
+    assert!(leangz::lgz::is_supported(part));
+  }
+
+  let mut compressed = Vec::new();
+  leangz::lgz::compress(&[&olean, &server, &private], &mut compressed);
+  assert_eq!(&compressed[..4], b"LGZ4");
+  let (decompressed_buf, ranges) = leangz::lgz::decompress(Cursor::new(&compressed), 3);
+
+  assert_eq!(ranges.len(), 3, "Expected 3 ranges for the 3 files");
+  assert_eq!(olean, &decompressed_buf[ranges[0].clone()]);
+  assert_eq!(server, &decompressed_buf[ranges[1].clone()]);
+  assert_eq!(private, &decompressed_buf[ranges[2].clone()]);
+
+  let input_size = olean.len() + server.len() + private.len();
+  assert!(
+    compressed.len() * 100 < input_size * 20,
+    "compressed to {} of {input_size} bytes; are the `Expr` hashes recomputed correctly?",
+    compressed.len()
+  );
+}
+
 /// A version 4 `.olean` with closures records them after the compacted data, which `lgz` does
 /// not support.
 #[test]

@@ -98,6 +98,36 @@ def priv (n : Nat) : Nat := (fun k => k + n) n
 theorem priv_eq (n : Nat) : priv n = n + n := rfl
 ```
 
+- `BigNumbers.olean`, `BigNumbers.olean.server`, `BigNumbers.olean.private` - A module in the version 5 `.olean` format of leanprover/lean4#16240, which stores big numbers as scalar arrays instead of GMP numbers (25K, 3.2K, 15K)
+
+`BigNumbers` was built with a stage 2 build of leanprover/lean4#16240 (`lean -o`) from `BigNumbers.lean`:
+
+```lean
+module
+
+/-!
+Stores big numbers in the version 5 `.olean` format of leanprover/lean4#16240, where they are
+scalar arrays instead of GMP numbers.
+-/
+
+-- big `Nat` literals in `Expr.lit`
+public def big : Nat := 123456789012345678901234567890
+public def bigger : Nat := 2 ^ 200 + 340282366920938463463374607431768211457
+
+-- a big negative `Int` (magnitude and sign byte)
+public def negBig : Int := -98765432109876543210987654321
+
+-- a big `Nat` as a value in a structure
+public structure Box where
+  n : Nat
+
+public def box : Box := ⟨18446744073709551616⟩
+
+theorem big_pos : 0 < big := by decide
+
+def priv : Nat := big * 1000000000000000000000
+```
+
 ## Running the Test
 
 ```bash
@@ -112,7 +142,7 @@ cargo test --test module_compression -- --nocapture
 
 ## Test Structure
 
-The test is located in `tests/module_compression.rs` and includes six tests:
+The test is located in `tests/module_compression.rs` and includes seven tests:
 
 1. **`test_single_olean_roundtrip`** - Tests single file compression
 2. **`test_module_roundtrip`** - Tests module (3-file) compression
@@ -120,6 +150,7 @@ The test is located in `tests/module_compression.rs` and includes six tests:
 4. **`test_wide_scalar_array_roundtrip`** - Tests single file compression of an `.olean` holding scalar arrays with 8-byte elements
 5. **`test_v4_module_roundtrip`** - Tests module compression of version 4 `.olean`s, and that their `Expr` hashes are recomputed
 6. **`test_v4_closures_unsupported`** - Tests that a version 4 `.olean` with closures is reported as unsupported
+7. **`test_v5_module_roundtrip`** - Tests module compression of version 5 `.olean`s
 
 `tests/ltar_fallback.rs` packs and unpacks the `ExprHash` module with `leantar`, once as is and once with a closure in its `.olean`, which must then be packed without `lgz`.
 
